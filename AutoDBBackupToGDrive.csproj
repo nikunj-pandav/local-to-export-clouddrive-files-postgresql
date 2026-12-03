@@ -1,0 +1,19 @@
+﻿<Project Sdk="Microsoft.NET.Sdk.Worker">
+
+	<PropertyGroup>
+		<TargetFramework>net8.0</TargetFramework>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<UserSecretsId>dotnet-AutoDBBackupToGDrive-024147FA-C0B2-41FB-A93E-A93E8A588920</UserSecretsId>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Google.Apis.Drive.v3" Version="1.68.0.3466" />
+		<PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="8.0.0" />
+		<PackageReference Include="Npgsql" Version="10.0.1" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<Folder Include="Assets\" CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
+</Project>
