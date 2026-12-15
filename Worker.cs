@@ -14,10 +14,12 @@ namespace AutoDBBackupToGDrive
 
         public override async Task StopAsync(CancellationToken cancellationToken)
         {
-            Utils.WriteLog($"",
+            Utils.WriteLog("",
                         $"*******************************************************************" + Environment.NewLine
                          + "Service Stopped at : " + DateTimeOffset.UtcNow + Environment.NewLine);
-            await StartFileLogger(new CancellationTokenSource(TimeSpan.FromSeconds(1)).Token);
+            // Flush once — do not start the logger loop here. A canceled Delay used to throw
+            // unhandled TaskCanceledException during shutdown → SIGABRT / systemd core-dump.
+            FlushFileLogger();
             await base.StopAsync(cancellationToken);
         }
 
@@ -32,15 +34,30 @@ namespace AutoDBBackupToGDrive
                          "Service Started at : " + DateTimeOffset.UtcNow + Environment.NewLine);
                     List<Task> tasks = new List<Task>();
                     tasks.Add(StartFileLogger(stoppingToken));
-                    DriveService? gDriveService = createGoogleDriveService();
+                    DriveService? gDriveService = null;
+                    try
+                    {
+                        gDriveService = createGoogleDriveService();
+                    }
+                    catch (Exception ex)
+                    {
+                        Utils.WriteLog("", $"*******************************************************************{Environment.NewLine}" +
+                            $"Google Drive credential/init failed at: {DateTimeOffset.UtcNow}{Environment.NewLine}" +
+                            System.Text.Json.JsonSerializer.Serialize(new { ex.Message, InnerExceptionMessage = ex.InnerException?.Message, ex.StackTrace }));
+                    }
+
                     tasks.Add(StartPostgresBackup(gDriveService, stoppingToken));
                     await Task.WhenAll(tasks);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
                 }
                 catch (Exception ex)
                 {
                     Utils.WriteLog($"", $"*******************************************************************" + Environment.NewLine +
                                          "Exception at: " + DateTimeOffset.UtcNow + " \nException: " + System.Text.Json.JsonSerializer.Serialize(new { ex.Message, InnerExceptionMessage = ex.InnerException?.Message, ex.StackTrace, ex.Source, ex.HelpLink }));
-                    await StartFileLogger(new CancellationTokenSource(TimeSpan.FromSeconds(1)).Token);
+                    FlushFileLogger();
                 }
                 finally
                 {
@@ -88,15 +105,11 @@ namespace AutoDBBackupToGDrive
                             if (File.Exists(FilePath)) File.Delete(FilePath);
                             if (File.Exists(zipFilePath)) File.Delete(zipFilePath);
 
-                            // pg_dump path
-                            string pgDumpPath = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
-                                ? "C:/Program Files/PostgreSQL/17/bin/pg_dump.exe"
-                                : "/usr/bin/pg_dump";
+                            string pgDumpPath = ResolvePgDumpPath();
+                            // Do not quote paths here — no shell is used, quotes become part of the path.
+                            string arguments = $"-Fp -h {builder.Host} -p {builder.Port} -U {builder.Username} -f {FilePath} {dbName}";
 
-                            // pg_dump arguments for plain SQL
-                            string arguments = $"-Fp -h {builder.Host} -p {builder.Port} -U {builder.Username} -f \"{FilePath}\" {dbName}";
-
-                            var process = new Process
+                            using var process = new Process
                             {
                                 StartInfo = new ProcessStartInfo
                                 {
@@ -109,20 +122,21 @@ namespace AutoDBBackupToGDrive
                                 }
                             };
 
-                            // Set password for pg_dump
                             process.StartInfo.Environment["PGPASSWORD"] = builder.Password;
 
-                            // Start dump process
                             process.Start();
+                            // Read both streams while the process runs to avoid pipe-buffer deadlock.
+                            var stdoutTask = process.StandardOutput.ReadToEndAsync(stoppingToken);
+                            var stderrTask = process.StandardError.ReadToEndAsync(stoppingToken);
                             await process.WaitForExitAsync(stoppingToken);
+                            string stdout = await stdoutTask;
+                            string stderr = await stderrTask;
 
                             if (process.ExitCode != 0)
                             {
-                                string error = await process.StandardError.ReadToEndAsync();
-                                throw new Exception($"pg_dump failed: {error}");
+                                throw new Exception($"pg_dump failed (exit {process.ExitCode}): {stderr}");
                             }
 
-                            // Check if dump file exists and zip it
                             if (File.Exists(FilePath))
                             {
                                 using (FileStream fs = new FileStream(zipFilePath, FileMode.Create))
@@ -131,7 +145,8 @@ namespace AutoDBBackupToGDrive
                                     arch.CreateEntryFromFile(FilePath, FileName);
                                 }
 
-                                // Upload zip to Google Drive
+                                try { File.Delete(FilePath); } catch { /* best effort */ }
+
                                 await AddUpdateFiles(gDriveService, zipFilePath, zipFileName);
 
                                 Utils.WriteLog("",
@@ -143,7 +158,8 @@ namespace AutoDBBackupToGDrive
                             {
                                 Utils.WriteLog("",
                                     "*******************************************************************" + Environment.NewLine +
-                                    $"Dump file not found for DB: {dbName}");
+                                    $"Dump file not found for DB: {dbName}" +
+                                    (string.IsNullOrWhiteSpace(stdout) ? "" : Environment.NewLine + stdout));
                             }
                         }
                         catch (Exception ex)
@@ -201,7 +217,7 @@ namespace AutoDBBackupToGDrive
             return null;
         }
 
-        private async Task<string?> AddUpdateFiles(DriveService driveService, string filePath, string gDriveFileName)
+        private async Task<string?> AddUpdateFiles(DriveService? driveService, string filePath, string gDriveFileName)
         {
             string? fileId = null;
             if (driveService != null)
@@ -227,65 +243,113 @@ namespace AutoDBBackupToGDrive
             return fileId;
         }
 
+        private static string ResolvePgDumpPath()
+        {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                const string windowsPath = "C:/Program Files/PostgreSQL/17/bin/pg_dump.exe";
+                if (File.Exists(windowsPath))
+                {
+                    return windowsPath;
+                }
+
+                return "pg_dump.exe";
+            }
+
+            string[] linuxCandidates =
+            {
+                "/usr/bin/pg_dump",
+                "/usr/local/bin/pg_dump",
+                "/bin/pg_dump"
+            };
+
+            foreach (string candidate in linuxCandidates)
+            {
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            // Fall back to PATH (requires postgresql-client installed).
+            return "pg_dump";
+        }
+
         private void SetLinuxDirectoryPermissions(string directoryPath)
         {
             try
             {
-                // Set permissions to 777 (rwxrwxrwx) so SQL Server (mssql user) can write
-                // Alternatively, you can use 775 if you want more restrictive permissions
                 var processStartInfo = new ProcessStartInfo
                 {
                     FileName = "/bin/chmod",
-                    Arguments = $"777 \"{directoryPath}\"",
+                    // No shell: do not wrap the path in quotes.
+                    ArgumentList = { "777", directoryPath },
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
 
-                using (var process = Process.Start(processStartInfo))
+                using var process = Process.Start(processStartInfo);
+                if (process != null)
                 {
-                    if (process != null)
+                    if (!process.WaitForExit(5000))
                     {
-                        process.WaitForExit(5000); // Wait up to 5 seconds
-                        if (process.ExitCode != 0)
-                        {
-                            string error = process.StandardError.ReadToEnd();
-                            Utils.WriteLog("", $"Failed to set directory permissions: {error}");
-                        }
+                        try { process.Kill(entireProcessTree: true); } catch { }
+                        Utils.WriteLog("", "Failed to set directory permissions: chmod timed out");
+                        return;
+                    }
+
+                    if (process.ExitCode != 0)
+                    {
+                        string error = process.StandardError.ReadToEnd();
+                        Utils.WriteLog("", $"Failed to set directory permissions: {error}");
                     }
                 }
             }
             catch (Exception ex)
             {
-                // Log but don't fail - permissions might be set manually
                 Utils.WriteLog("", $"Warning: Could not set directory permissions automatically: {ex.Message}. " +
-                    "Please ensure the directory is writable by the mssql user (e.g., run: chmod 777 " + directoryPath + " or chown mssql:mssql " + directoryPath + ")");
+                    "Ensure the service user can write to " + directoryPath);
             }
         }
 
         #region FileLogger
+        private static void FlushFileLogger()
+        {
+            try
+            {
+                if (!Utils.SaveInProgress)
+                {
+                    Utils.SaveQueuedDataIntoFile();
+                }
+            }
+            catch
+            {
+                // best effort during shutdown / error paths
+            }
+        }
+
         private async Task StartFileLogger(CancellationToken stoppingToken)
         {
             while (!stoppingToken.IsCancellationRequested)
             {
                 try
                 {
-
-                    if (!Utils.SaveInProgress)
-                    {
-                        Utils.SaveQueuedDataIntoFile();
-                    }
+                    FlushFileLogger();
+                    await Task.Delay(FileLoggerSettings.TimeSpan, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    break;
                 }
                 catch
                 {
-
-                }
-                finally
-                {
-                    await Task.Delay(FileLoggerSettings.TimeSpan, stoppingToken);
+                    // keep logger alive
                 }
             }
+
+            FlushFileLogger();
         }
         #endregion
     }

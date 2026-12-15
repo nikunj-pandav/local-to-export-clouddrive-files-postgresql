@@ -1,0 +1,22 @@
+[Unit]
+Description=B2B PostgreSQL Database Backup To Google Drive
+After=network.target
+
+[Service]
+Type=notify
+WorkingDirectory=/var/www/BG-Services/B2BPostgresDBToGDriveBackup.service
+ExecStart=/opt/dotnet8/dotnet /var/www/BG-Services/B2BPostgresDBToGDriveBackup.service/AutoDBBackupToGDrive.dll
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+SyslogIdentifier=B2BPostgresDBToGDriveBackup
+Environment=ASPNETCORE_ENVIRONMENT=Production
+Environment=DOTNET_ENVIRONMENT=Production
+Environment=DOTNET_PrintExceptions=1
+
+# Optional: keep a core for diagnosis if it still crashes
+# LimitCORE=infinity
+
+[Install]
+WantedBy=multi-user.target
